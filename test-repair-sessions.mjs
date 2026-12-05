@@ -4,13 +4,14 @@
  */
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { zstdCompressSync } from 'node:zlib'
+import { zstdCompressSync, zstdDecompressSync } from 'node:zlib'
 import {
   assertRepairedSession,
   decodeSessionLog,
   diagnoseSession,
   encodeSessionLog,
   planSessionRepair,
+  splitZstdFrames,
 } from './src/repair-sessions.js'
 
 const header = { type: 'session', version: 4, id: 'import-test', createdAt: 1, cwd: 'C:\\tmp', isSeeded: false, delegationDepth: 0 }
@@ -120,7 +121,7 @@ test('plan：head 不在打开的 step 内时拒绝修改', () => {
   assert.equal(plan.status, 'skipped')
 })
 
-test('zstd 多帧日志可读，写回为单帧', () => {
+test('zstd 多帧日志可读，写回时首帧只放 header 行', () => {
   const events = brokenSession()
   const lines = [JSON.stringify(header), ...events.map((item) => JSON.stringify(item))]
   const split = Math.floor(lines.length / 2)
@@ -132,7 +133,19 @@ test('zstd 多帧日志可读，写回为单帧', () => {
   assert.equal(decoded.header.id, 'import-test')
   assert.equal(decoded.events.length, events.length)
 
-  const roundTrip = decodeSessionLog(encodeSessionLog(decoded.header, decoded.events))
+  // 远端 DSH 的 readFirstZstdLine 只解第一帧，并断言它恰好是一行 header
+  const encoded = encodeSessionLog(decoded.header, decoded.events, { chunkBytes: 64 })
+  const frames = splitZstdFrames(encoded)
+  assert.ok(frames.length > 1, '写回应分帧，而不是压成单帧')
+  const first = zstdDecompressSync(frames[0]).toString('utf8')
+  assert.equal(first, JSON.stringify(header) + '\n')
+  for (const frame of frames.slice(1)) {
+    assert.ok(zstdDecompressSync(frame).toString('utf8').endsWith('\n'), '事件帧应以换行结束')
+  }
+  const plaintext = frames.map((frame) => zstdDecompressSync(frame).toString('utf8')).join('')
+  assert.equal(plaintext, [JSON.stringify(header), ...decoded.events.map((item) => JSON.stringify(item))].join('\n') + '\n')
+
+  const roundTrip = decodeSessionLog(encoded)
   assert.equal(roundTrip.events.length, events.length)
   assert.deepEqual(roundTrip.events.at(-1), decoded.events.at(-1))
 })

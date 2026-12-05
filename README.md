@@ -110,6 +110,11 @@ node scripts/repair-sessions.mjs --root <sessions 目录> --json   # 自定义�
 需要 Node ≥ 22.15（`node:zlib` 的 zstd 支持）。修复前会先做结构自检（head 在最前、seq 连续、
 head 落在打开的 step 内），不自检通过不会写盘。
 
+写回时沿用 DSH 的落盘布局：**第一帧只放 header 一行**，事件按换行边界分帧，并开启 checksum。
+这一点是硬要求——DSH 读列表时只解第一帧并断言它恰好是一行 header（
+`first frame is not exactly one header line`），把整个文件压成单帧会让会话被当成损坏、
+直接从列表里消失。
+
 ## 开发
 
 ```bash

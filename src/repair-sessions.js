@@ -13,7 +13,8 @@
  *   - planSessionRepair(header, events) 把 system head 挪到第一条 surface 事件之前
  *     （没有 head 时补一条与 0.1.3 修复后一致的占位 head），并按序重排 seq 与
  *     所有 seq 引用（surfaceOp.startSeq/endSeq、sourceEventSeqs、messageSeqs…）
- *   - decodeSessionLog / encodeSessionLog  zstd 多帧读取、单帧写回
+ *   - decodeSessionLog / encodeSessionLog  zstd 多帧读取；写回按 DSH 落盘布局分帧
+ *     （首帧只放 header 行，事件按换行切帧，见 encodeSessionLog）
  *   - listSessionLogs / repairSessionFile 扫描 ~/.dsh/sessions、备份后原地重写
  *
  * 只做「把已有内容摆到合法位置」，不删除、不改写任何消息内容；写回前先校验
@@ -22,7 +23,7 @@
 import { readdirSync, readFileSync, writeFileSync, renameSync, copyFileSync, mkdirSync, existsSync } from 'node:fs'
 import { dirname, join, basename } from 'node:path'
 import { homedir } from 'node:os'
-import { zstdCompressSync, zstdDecompressSync } from 'node:zlib'
+import { zstdCompressSync, zstdDecompressSync, constants as zlibConstants } from 'node:zlib'
 
 /** surface 事件类型：这些事件的 surfaceOp 决定消息在界面上的可见性 */
 export const SURFACE_TYPES = new Set([
@@ -33,21 +34,72 @@ export const SURFACE_TYPES = new Set([
   'tool/result',
 ])
 
-const ZSTD_MAGIC = [0x28, 0xb5, 0x2f, 0xfd]
+const ZSTD_MAGIC = 0xfd2fb528
 
-/** 按 zstd 帧魔数切分（DSH 落盘时可能把多帧拼在一个文件里） */
-function splitZstdFrames(buffer) {
+/**
+ * 按帧头解析切分 zstd 帧（DSH 落盘时把多帧拼在一个文件里）。
+ *
+ * 不能靠搜魔数切分：压缩后的载荷里可能恰好出现 28 b5 2f fd 四个字节。
+ * 这里和 dsh-session-persistence-jsonl 的 scanZstdFrames 一样逐帧解析帧头与块头。
+ * @param {Buffer} buffer - 完整文件内容
+ * @param {number} [maxFrames] - 最多扫描多少帧（Infinity 表示全部）
+ * @returns {{start: number, end: number}[]} 完整帧的字节区间
+ */
+export function scanZstdFrames(buffer, maxFrames = Number.POSITIVE_INFINITY) {
   const frames = []
-  let start = 0
-  for (let i = 0; i + 3 < buffer.length; i++) {
-    if (buffer[i] === ZSTD_MAGIC[0] && buffer[i + 1] === ZSTD_MAGIC[1]
-      && buffer[i + 2] === ZSTD_MAGIC[2] && buffer[i + 3] === ZSTD_MAGIC[3]) {
-      if (i > start) frames.push(buffer.subarray(start, i))
-      start = i
+  let offset = 0
+  while (offset < buffer.length) {
+    const start = offset
+    if (buffer.length - offset < 4) throw new Error(`会话日志末尾有残帧（字节 ${offset}）`)
+    if (buffer.readUInt32LE(offset) !== ZSTD_MAGIC) {
+      throw new Error(`会话日志第 ${offset} 字节不是 zstd 帧起始标记`)
     }
+    offset += 4
+
+    if (offset === buffer.length) throw new Error(`会话日志末尾有残帧（字节 ${start}）`)
+    const descriptor = buffer.readUInt8(offset)
+    offset += 1
+    if ((descriptor & 0x18) !== 0) throw new Error(`会话日志帧头保留了未定义位（字节 ${offset - 1}）`)
+
+    const contentSizeFlag = descriptor >>> 6
+    const singleSegment = (descriptor & 0x20) !== 0
+    const checksum = (descriptor & 0x04) !== 0
+    const dictionaryFlag = descriptor & 0x03
+    const dictionaryBytes = dictionaryFlag === 3 ? 4 : dictionaryFlag
+    const contentSizeBytes = contentSizeFlag === 0
+      ? (singleSegment ? 1 : 0)
+      : 1 << contentSizeFlag
+    const headerBytes = (singleSegment ? 0 : 1) + dictionaryBytes + contentSizeBytes
+    if (buffer.length - offset < headerBytes) throw new Error(`会话日志末尾有残帧（字节 ${start}）`)
+    offset += headerBytes
+
+    for (;;) {
+      if (buffer.length - offset < 3) throw new Error(`会话日志末尾有残帧（字节 ${start}）`)
+      const blockHeader = buffer.readUIntLE(offset, 3)
+      offset += 3
+      const lastBlock = (blockHeader & 1) !== 0
+      const blockType = (blockHeader >>> 1) & 0x03
+      const blockSize = blockHeader >>> 3
+      if (blockType === 0x03) throw new Error(`会话日志块类型非法（字节 ${offset - 3}）`)
+      const payloadBytes = blockType === 0x01 ? 1 : blockSize
+      if (buffer.length - offset < payloadBytes) throw new Error(`会话日志末尾有残帧（字节 ${start}）`)
+      offset += payloadBytes
+      if (lastBlock) break
+    }
+
+    if (checksum) {
+      if (buffer.length - offset < 4) throw new Error(`会话日志末尾有残帧（字节 ${start}）`)
+      offset += 4
+    }
+    frames.push({ start, end: offset })
+    if (frames.length === maxFrames) return frames
   }
-  if (start < buffer.length) frames.push(buffer.subarray(start))
-  return frames.filter((frame) => frame.length > 0)
+  return frames
+}
+
+/** 把文件切成完整帧（解码用） */
+export function splitZstdFrames(buffer) {
+  return scanZstdFrames(buffer).map(({ start, end }) => buffer.subarray(start, end))
 }
 
 /** 解码会话日志：首行 header，其余每行一个事件 */
@@ -62,10 +114,55 @@ export function decodeSessionLog(buffer) {
   return { header, events }
 }
 
-/** 编码会话日志：header + 事件逐行，单帧 zstd 写回（读取端按魔数分帧，帧数不影响） */
-export function encodeSessionLog(header, events) {
-  const lines = [JSON.stringify(header), ...events.map((event) => JSON.stringify(event))]
-  return zstdCompressSync(Buffer.from(lines.join('\n') + '\n', 'utf8'))
+/**
+ * 编码会话日志，按 DSH 的落盘布局分帧。
+ *
+ * 读取端（dsh-session-persistence-jsonl 的 readFirstZstdLine）只解第一帧并断言
+ * "first frame is not exactly one header line"：首帧必须只含 header 一行
+ * （以 \n 结尾、内部不得再有换行），否则会话会被当成损坏、直接从列表里消失。
+ * 所以这里不能把整个文件压成一帧—header 单独一帧，事件按换行边界切帧（默认 1 MiB）。
+ * @param {object} header - 会话 header
+ * @param {object[]} events - 事件
+ * @param {{chunkBytes?: number}} [options] - 事件帧切分粒度（测试可调小）
+ * @returns {Buffer} 多帧拼接的 zstd 内容
+ */
+export function encodeSessionLog(header, events, options = {}) {
+  const chunkBytes = Math.max(1, options.chunkBytes ?? (1 << 20))
+  const frames = [compressFrame(JSON.stringify(header) + '\n')]
+  for (const chunk of splitAtNewlines(eventLines(events), chunkBytes)) {
+    frames.push(compressFrame(chunk))
+  }
+  return Buffer.concat(frames)
+}
+
+/** 事件逐行拼成文本（每条以 \n 结尾，便于从换行处切帧） */
+function eventLines(events) {
+  return events.map((event) => JSON.stringify(event) + '\n').join('')
+}
+
+/** 按换行边界把文本切块：每块尽量不超过 chunkBytes，但绝不切断一行 */
+function splitAtNewlines(text, chunkBytes) {
+  const chunks = []
+  let start = 0
+  while (start < text.length) {
+    let end
+    if (text.length - start <= chunkBytes) {
+      end = text.length
+    } else {
+      const nl = text.indexOf('\n', start + chunkBytes)
+      end = nl === -1 ? text.length : nl + 1
+    }
+    chunks.push(text.slice(start, end))
+    start = end
+  }
+  return chunks
+}
+
+/** 压一帧 zstd，与运行时一致地开启 checksum */
+function compressFrame(text) {
+  return zstdCompressSync(Buffer.from(text, 'utf8'), {
+    params: { [zlibConstants.ZSTD_c_checksumFlag]: 1 },
+  })
 }
 
 /**
