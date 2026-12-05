@@ -2,7 +2,11 @@
 
 ## [0.1.3] - 2026-11-11
 
+### Added
+- `scripts/repair-sessions.mjs`：原地修复 0.1.2 及更早版本导入的旧会话（把续聊后追加的 system head 移回第一条 surface 事件之前，重排 seq 与 seq 引用；默认只扫描，`--apply` 才写盘并先备份）。已导入的旧会话不必重新导入（#7）。
+
 ### Fixed
+- `scripts/repair-sessions.mjs` 写回时按 DSH 落盘布局分帧（首帧只放 header 行、事件按换行切帧、开 checksum），而不是把整个文件压成单帧：后者会让 DSH 读列表时判定 `first frame is not exactly one header line`，修复过的会话会从列表里消失。解码侧也改成按帧头解析切帧，不再靠搜索帧魔数（载荷里可能恰好出现魔数字节）。
 - 为新导入的会话预留系统提示词头，避免续聊后重启时历史加载失败（#7）。此前已导入的会话不会自动修复，可从原始记录重新导入。
 
 ## [0.1.2] - 2026-09-15
