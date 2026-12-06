@@ -86,6 +86,34 @@ dsh web
 - 图片附件降级为占位文本（部分工具不支持 image block）
 - 被截断的历史消息不保留（超长会话的中间轮次丢失，但保留摘要与锚点）
 - reasonix 桌面版部分会话标题依赖 `.titles.json`，缺失时回退文件名提取
+- 0.1.2 及更早版本导入的会话没有 system head，在 DSH 里续聊一轮后会加载失败（`system/message requires a protected first surface head`）。新导入不受影响；旧会话可用 `node scripts/repair-sessions.mjs` 原地修复，无需重新导入
+
+## 修复旧会话（0.1.2 及更早导入）
+
+旧版导入的会话缺 system head，续聊一次后 DSH 读盘会报：
+
+```text
+SessionFormatError: system/message requires a protected first surface head
+```
+
+`scripts/repair-sessions.mjs` 会把续聊时追加的 system head 挪到第一条 surface 事件之前，
+并按序重排 `seq` 与所有 seq 引用（`sourceEventSeqs`、`messageSeqs`、`surfaceOp.startSeq/endSeq`），
+已有消息内容一条不改；没有 head 的会话可以补一条与 0.1.3 相同形状的占位 head。
+
+```bash
+node scripts/repair-sessions.mjs                  # 只扫描，列出需要修复的会话
+node scripts/repair-sessions.mjs --apply          # 备份后原地修复（默认备份到会话目录，*.bak-<时间戳>）
+node scripts/repair-sessions.mjs --headless       # 顺带给「暂时还能打开、续聊后会坏」的会话补头
+node scripts/repair-sessions.mjs --root <sessions 目录> --json   # 自定义目录 / 机器可读输出
+```
+
+需要 Node ≥ 22.15（`node:zlib` 的 zstd 支持）。修复前会先做结构自检（head 在最前、seq 连续、
+head 落在打开的 step 内），不自检通过不会写盘。
+
+写回时沿用 DSH 的落盘布局：**第一帧只放 header 一行**，事件按换行边界分帧，并开启 checksum。
+这一点是硬要求——DSH 读列表时只解第一帧并断言它恰好是一行 header（
+`first frame is not exactly one header line`），把整个文件压成单帧会让会话被当成损坏、
+直接从列表里消失。
 
 ## 开发
 
@@ -95,6 +123,7 @@ node test-events.mjs   # toSessionEvents 单元测试 21 项（工具配对/孤�
 node test-codex.mjs    # codex 解析器 7 项（exec_command 参数转 JSON）
 node test-reasonix.mjs # reasonix 解析器 5 项
 node test-slug.mjs     # slug 路径解码 4 项
+node --test test-repair-sessions.mjs   # 旧会话修复 6 项（head 搬移/补头/seq 重排/zstd 往返）
 npm pack           # 打包验证
 ```
 

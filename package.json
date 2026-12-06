@@ -17,7 +17,8 @@
     "lib",
     "cordis.patch.yml",
     "README.md",
-    "LICENSE"
+    "LICENSE",
+    "scripts"
   ],
   "keywords": [
     "dsh",
@@ -61,7 +62,8 @@
   },
   "scripts": {
     "build": "node build.mjs",
-    "prepack": "node build.mjs"
+    "prepack": "node build.mjs",
+    "repair": "node scripts/repair-sessions.mjs"
   },
   "devDependencies": {
     "esbuild": "^0.28.2"
